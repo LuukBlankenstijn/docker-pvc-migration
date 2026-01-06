@@ -124,7 +124,7 @@ func (u *Updater) updateDocumentIfPVC(document string, pvcs []*types.PVCInfo) (s
 		return document, false
 	}
 
-	// Update the storage size
+	// Update the storage size and access mode
 	spec, ok := obj["spec"].(map[string]interface{})
 	if !ok {
 		return document, false
@@ -144,7 +144,27 @@ func (u *Updater) updateDocumentIfPVC(document string, pvcs []*types.PVCInfo) (s
 	oldSize := requests["storage"]
 	requests["storage"] = matchingPVC.NewSize
 
-	fmt.Printf("  %s/%s: %v → %s\n", namespace, name, oldSize, matchingPVC.NewSize)
+	// Update access modes if we have access mode information
+	if matchingPVC.AccessMode != "" {
+		var accessModes []string
+		if matchingPVC.AccessMode == "ReadWriteMany" {
+			accessModes = []string{"ReadWriteMany"}
+		} else {
+			accessModes = []string{"ReadWriteOnce"}
+		}
+
+		spec["accessModes"] = accessModes
+
+		if matchingPVC.IsShared {
+			fmt.Printf("  %s/%s: %v → %s, AccessMode: %s (shared volume)\n",
+				namespace, name, oldSize, matchingPVC.NewSize, matchingPVC.AccessMode)
+		} else {
+			fmt.Printf("  %s/%s: %v → %s, AccessMode: %s\n",
+				namespace, name, oldSize, matchingPVC.NewSize, matchingPVC.AccessMode)
+		}
+	} else {
+		fmt.Printf("  %s/%s: %v → %s\n", namespace, name, oldSize, matchingPVC.NewSize)
+	}
 
 	// Convert back to YAML
 	updatedYAML, err := yaml.Marshal(obj)

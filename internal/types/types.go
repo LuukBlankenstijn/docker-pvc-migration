@@ -8,9 +8,12 @@ type DockerVolumeInfo struct {
 }
 
 type PVCInfo struct {
-	Name          string
-	Namespace     string
-	RequestedSize string
-	MatchedVolume *DockerVolumeInfo
-	NewSize       string
+	Name           string
+	Namespace      string
+	RequestedSize  string
+	MatchedVolume  *DockerVolumeInfo
+	NewSize        string
+	AccessMode     string   // ReadWriteOnce or ReadWriteMany
+	IsShared       bool     // Whether volume is shared by multiple services
+	UsedByServices []string // Services that use this volume
 }

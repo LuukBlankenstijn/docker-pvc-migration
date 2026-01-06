@@ -7,6 +7,7 @@ import (
 
 	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/docker"
 	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/kubernetes"
+	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/longhorn"
 	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/matcher"
 	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/migration"
 	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/ui"
@@ -16,10 +17,11 @@ import (
 func main() {
 	var execute = flag.Bool("execute", false, "Execute the migration (default is dry-run)")
 	var namespace = flag.String("namespace", "default", "Kubernetes namespace for PVCs")
+	var enableLonghorn = flag.Bool("longhorn", false, "Enable Longhorn-specific features (analyze shared volumes for ReadWriteMany)")
 	flag.Parse()
 
 	if len(flag.Args()) < 1 {
-		fmt.Println("Usage: go run main.go [--execute] [--namespace=default] <yaml-directory>")
+		fmt.Println("Usage: go run main.go [--execute] [--namespace=default] [--longhorn] <yaml-directory>")
 		os.Exit(1)
 	}
 
@@ -61,6 +63,19 @@ func main() {
 	}
 
 	matchedPVCs := volumeMatcher.MatchVolumes(pvcs)
+
+	// Longhorn-specific analysis for shared volumes
+	if *enableLonghorn {
+		fmt.Println("\n=== Longhorn Analysis ===")
+		longhornAnalyzer := longhorn.NewAnalyzer()
+
+		volumeAccess, err := longhornAnalyzer.AnalyzeVolumeAccess(yamlDir)
+		if err != nil {
+			fmt.Printf("Warning: Longhorn analysis failed: %v\n", err)
+		} else {
+			longhornAnalyzer.UpdatePVCsWithAccessModes(matchedPVCs, volumeAccess)
+		}
+	}
 
 	// Interactive size configuration
 	userInterface := ui.NewInterface()
