@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/kubernetes"
 	"github.com/LuukBlankenstijn/docker-pvc-migration/internal/types"
 	"gopkg.in/yaml.v3"
 )
@@ -18,6 +21,8 @@ import (
 type Engine struct {
 	migrationNamespace string // Namespace for migration pods
 	yamlDirectory      string // Directory containing YAML files
+	k8sParser          *kubernetes.Parser
+	nodeName           string
 }
 
 func NewEngine(migrationNamespace, yamlDirectory string) *Engine {
@@ -27,11 +32,44 @@ func NewEngine(migrationNamespace, yamlDirectory string) *Engine {
 	return &Engine{
 		migrationNamespace: migrationNamespace,
 		yamlDirectory:      yamlDirectory,
+		k8sParser:          kubernetes.NewParser(),
 	}
 }
 
 func (e *Engine) StartMigration(pvcs []*types.PVCInfo) error {
-	fmt.Println("\n=== Starting Migration Process ===")
+	fmt.Println("\n=== Pre-migration Validation ===")
+
+	// First pass: Fetch all in-use PVCs in the namespace at once
+	inUseMap, err := e.k8sParser.GetInUsePVCs(e.migrationNamespace)
+	if err != nil {
+		fmt.Printf("Warning: Could not check if PVCs are in use: %v\n", err)
+		inUseMap = make(map[string]string)
+	}
+
+	for _, pvc := range pvcs {
+		if pvc.MatchedVolume == nil {
+			continue
+		}
+
+		fmt.Printf("  Validating PVC %s...\n", pvc.Name)
+		if podName, inUse := inUseMap[pvc.Name]; inUse {
+			return fmt.Errorf("pre-migration check failed: PVC %s is currently in use by pod %s. Please stop all pods using the target PVCs before starting the migration", pvc.Name, podName)
+		}
+	}
+
+	fmt.Println("✅ All target PVCs are available for migration.")
+
+	// Select node once for all migrations
+	nodeName, err := e.getCurrentNodeName()
+	if err != nil {
+		return fmt.Errorf("failed to select node: %v", err)
+	}
+	e.nodeName = nodeName
+
+	fmt.Println("\n=== Starting Parallel Migration Process ===")
+
+	var wg sync.WaitGroup
+	errChan := make(chan error, len(pvcs))
 
 	for i, pvc := range pvcs {
 		if pvc.MatchedVolume == nil {
@@ -39,25 +77,48 @@ func (e *Engine) StartMigration(pvcs []*types.PVCInfo) error {
 			continue
 		}
 
-		fmt.Printf("\n[%d/%d] Migrating PVC: %s\n", i+1, len(pvcs), pvc.Name)
+		wg.Add(1)
+		go func(index int, p *types.PVCInfo) {
+			defer wg.Done()
+			fmt.Printf("\n[%d/%d] Starting migration for PVC: %s\n", index+1, len(pvcs), p.Name)
 
-		if err := e.migratePVC(pvc); err != nil {
-			fmt.Printf("❌ Failed to migrate %s: %v\n", pvc.Name, err)
-			return fmt.Errorf("migration failed for PVC %s: %v", pvc.Name, err)
-		}
+			if err := e.migratePVC(p); err != nil {
+				fmt.Printf("❌ Failed to migrate %s: %v\n", p.Name, err)
+				errChan <- fmt.Errorf("migration failed for PVC %s: %v", p.Name, err)
+				return
+			}
 
-		fmt.Printf("✅ Successfully migrated %s\n", pvc.Name)
+			fmt.Printf("✅ Successfully migrated %s\n", p.Name)
+		}(i, pvc)
 	}
 
-	fmt.Println("\n🎉 Migration completed successfully!")
+	// Wait for all migrations to complete
+	wg.Wait()
+	close(errChan)
+
+	// Check for errors
+	var errors []string
+	for err := range errChan {
+		errors = append(errors, err.Error())
+	}
+
+	if len(errors) > 0 {
+		return fmt.Errorf("migration completed with %d errors:\n%s", len(errors), strings.Join(errors, "\n"))
+	}
+
+	fmt.Println("\n🎉 Parallel migration completed successfully!")
 	return nil
 }
 
 func (e *Engine) migratePVC(pvc *types.PVCInfo) error {
-	// Apply the specific YAML file for this PVC
-	fmt.Printf("  Applying YAML file for PVC %s to namespace %s...\n", pvc.Name, e.migrationNamespace)
-	if err := e.createPVC(pvc); err != nil {
-		return fmt.Errorf("failed to apply YAML file: %v", err)
+	// Step 1: Create PVC if it doesn't exist
+	if !pvc.IsExisting {
+		fmt.Printf("  Applying YAML file for PVC %s to namespace %s...\n", pvc.Name, e.migrationNamespace)
+		if err := e.createPVC(pvc); err != nil {
+			return fmt.Errorf("failed to apply YAML file: %v", err)
+		}
+	} else {
+		fmt.Printf("  Using existing PVC %s in namespace %s...\n", pvc.Name, e.migrationNamespace)
 	}
 
 	// Step 2: Wait for PVC to be bound
@@ -188,14 +249,12 @@ func (e *Engine) waitForPVCBound(pvc *types.PVCInfo) error {
 }
 
 func (e *Engine) copyData(pvc *types.PVCInfo) error {
-	// Get current node name to schedule migration pod on the same node
-	nodeName, err := e.getCurrentNodeName()
-	if err != nil {
-		return fmt.Errorf("failed to get current node name: %v", err)
-	}
-
 	// Create migration pod in the migration namespace (from --namespace flag)
-	podName := fmt.Sprintf("migration-%s-%d", pvc.Name, time.Now().Unix())
+	// Add a small random component to avoid name collisions if multiple migrations start very quickly
+	podName := fmt.Sprintf("mig-%s-%d%d", pvc.Name, time.Now().Unix(), rand.Intn(100))
+	if len(podName) > 63 {
+		podName = podName[:63] // Kubernetes limit
+	}
 
 	podYAML := fmt.Sprintf(`apiVersion: v1
 kind: Pod
@@ -211,15 +270,19 @@ spec:
     command: ["/bin/sh", "-c"]
     args:
     - |
+      set -e
       echo "Starting data copy..."
       echo "Source: /docker-data"
       echo "Target: /pvc-data"
-      ls -la /docker-data/ || echo "Source directory empty or missing"
-      ls -la /pvc-data/ || echo "Target directory empty"
       
-      if [ "$(ls -A /docker-data 2>/dev/null)" ]; then
-        echo "Copying data..."
-        cp -av /docker-data/* /pvc-data/ 2>/dev/null || echo "No files to copy or copy failed"
+      echo "Cleaning target directory..."
+      # Use globbing that includes hidden files but avoids . and ..
+      rm -rf /pvc-data/* /pvc-data/.[!.]* /pvc-data/..?* 2>/dev/null || true
+      
+      echo "Copying data..."
+      # Use . to include hidden files from source
+      if [ -d "/docker-data" ] && [ "$(ls -A /docker-data)" ]; then
+        cp -av /docker-data/. /pvc-data/
         echo "Copy completed"
       else
         echo "Source directory is empty"
@@ -241,7 +304,7 @@ spec:
   - name: pvc-volume
     persistentVolumeClaim:
       claimName: %s
-`, podName, e.migrationNamespace, nodeName, pvc.MatchedVolume.Mountpoint, pvc.Name)
+`, podName, e.migrationNamespace, e.nodeName, pvc.MatchedVolume.Mountpoint, pvc.Name)
 
 	// Create the migration pod
 	cmd := exec.Command("kubectl", "apply", "-f", "-")
@@ -251,16 +314,16 @@ spec:
 		return fmt.Errorf("failed to create migration pod: %v\nOutput: %s", err, string(output))
 	}
 
-	fmt.Printf("  Migration pod %s created in namespace %s, scheduled on node %s\n", podName, e.migrationNamespace, nodeName)
+	fmt.Printf("  Migration pod %s created in namespace %s, scheduled on node %s\n", podName, e.migrationNamespace, e.nodeName)
 
 	// Wait for pod to complete
-	fmt.Printf("  Waiting for migration pod to complete...\n")
+	fmt.Printf("  Waiting for migration pod %s to complete...\n", podName)
 	if err := e.waitForPodCompletion(podName, e.migrationNamespace); err != nil {
 		return fmt.Errorf("migration pod failed: %v", err)
 	}
 
 	// Show pod logs
-	fmt.Printf("  Migration pod logs:\n")
+	fmt.Printf("  Migration pod %s logs:\n", podName)
 	if err := e.showPodLogs(podName, e.migrationNamespace); err != nil {
 		fmt.Printf("    Warning: Could not retrieve pod logs: %v\n", err)
 	}
@@ -409,7 +472,7 @@ func (e *Engine) waitForPodCompletion(podName, namespace string) error {
 				return fmt.Errorf("migration pod failed")
 			}
 
-			fmt.Printf("    Pod status: %s\n", phase)
+			fmt.Printf("    Pod %s status: %s\n", podName, phase)
 			time.Sleep(interval)
 		}
 	}
@@ -454,6 +517,8 @@ func (e *Engine) DryRun(pvcs []*types.PVCInfo) {
 		fmt.Println()
 	}
 
+	fmt.Println("⚠️  WARNING: When executing, ALL EXISTING DATA in the target PVCs will be DELETED")
+	fmt.Println("   before copying the new data from Docker volumes.")
+	fmt.Println()
 	fmt.Println("Use --execute to run the actual migration")
 }
-

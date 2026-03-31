@@ -38,6 +38,13 @@ func (ui *Interface) InteractiveSetSizes(pvcs []*types.PVCInfo) error {
 			fmt.Printf("  ⚠️  No matching Docker volume found!\n")
 		}
 
+		if pvc.IsExisting {
+			fmt.Printf("  Existing PVC size: %s (cannot be changed)\n", pvc.RequestedSize)
+			pvc.NewSize = pvc.RequestedSize
+			fmt.Println()
+			continue
+		}
+
 		fmt.Print("  Enter desired PVC size (or press Enter to use suggested): ")
 		input, err := ui.reader.ReadString('\n')
 		if err != nil {
@@ -83,4 +90,8 @@ func (ui *Interface) PrintSummary(pvcs []*types.PVCInfo) {
 		}
 		fmt.Println()
 	}
+
+	fmt.Println("⚠️  WARNING: Migration will DELETE ALL EXISTING DATA in the target Kubernetes PVCs")
+	fmt.Println("   before copying the new data from Docker volumes.")
+	fmt.Println()
 }

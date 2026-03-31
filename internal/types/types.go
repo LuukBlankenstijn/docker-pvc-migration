@@ -13,4 +13,5 @@ type PVCInfo struct {
 	RequestedSize string
 	MatchedVolume *DockerVolumeInfo
 	NewSize       string
+	IsExisting    bool
 }
